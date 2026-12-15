@@ -299,31 +299,41 @@ def show_info_inspect(url_str: str, active_ua: str) -> dict:
 
 
 def run_github_self_update() -> str:
-    """Pulls latest CyberBrowser & TerminalDeck-WebUI updates safely with backup."""
+    """Universal 1-click CyberDeckOS GitHub + Built-In Tools updater."""
     lines = [
-        f"[UPDATE] CyberBrowser v{APP_VERSION} GitHub Sync Engine",
-        f"  • Source 1 : {REPO_CYBERBROWSER}",
-        f"  • Source 2 : {REPO_TERMINALDECK_UI}",
+        f"[UPDATE] CyberDeckOS & CyberBrowser v{APP_VERSION} Universal GitHub Sync",
+        "  • CyberDeckOS Core   : https://github.com/FuturisticSoftwares/CyberDeckOS",
+        f"  • CyberBrowser       : {REPO_CYBERBROWSER}",
+        f"  • TerminalDeck Suite : {REPO_TERMINALDECK_UI}",
+        f"  • CyberWorld 3D      : {REPO_CYBERWORLD}",
+        "  • Built-In Apps      : VirtualDisplay, CyberKeyboard, SpoofingBrowser, WebRadio, SHOW-INFO",
     ]
     helper = Path("/usr/local/bin/cyberdeck-update")
     if helper.exists():
         try:
             proc = subprocess.run(
-                [str(helper), "browser"],
+                [str(helper), "all", "--github-only"],
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=180,
             )
             lines.append(proc.stdout.strip() or "(no stdout)")
             if proc.stderr.strip():
                 lines.append("[STDERR] " + proc.stderr.strip())
-            lines.append(f"[EXIT] {proc.returncode}")
+            lines.append(f"[EXIT] {proc.returncode} — Restart CyberBrowser to load any new browser UI.")
             return "\n".join(lines)
         except Exception as exc:
             lines.append(f"[WARN] Helper error: {exc}")
 
     # Direct GitHub API commit check fallback
-    for slug in ("FuturisticSoftwares/CyberBrowser", "FuturisticSoftwares/TerminalDeck-WebUI"):
+    for slug in (
+        "FuturisticSoftwares/CyberDeckOS",
+        "FuturisticSoftwares/CyberBrowser",
+        "FuturisticSoftwares/TerminalDeck-WebUI",
+        "FuturisticSoftwares/FuturisticSoftwares.github.io",
+        "FuturisticSoftwares/VirtualDisplay",
+        "FuturisticSoftwares/CyberKeyboard-FloatingUI",
+    ):
         try:
             req = urllib.request.Request(
                 f"https://api.github.com/repos/{slug}/commits?per_page=1",
