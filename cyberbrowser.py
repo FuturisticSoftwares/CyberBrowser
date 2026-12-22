@@ -10,23 +10,30 @@ Author   : FuturisticSoftwares (Team White Hat / PinoyUnknown)
 =============================================================================
 """
 
+import http.server
 import json
 import os
 import shutil
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "CyberBrowser"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 BING_REWARDS_URL = "https://rewards.bing.com/welcome?rh=KUrBj-Lpxm4&ref=rafsrchae"
 ANON_STATE_FILE = Path("/run/cyber-anonymous/state.json")
+OLLAMA_API_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+if not OLLAMA_API_BASE.startswith(("http://", "https://")):
+    OLLAMA_API_BASE = f"http://{OLLAMA_API_BASE}"
+DEFAULT_LOCAL_AI_MODEL = os.environ.get("CYBERDECK_AI_MODEL", "qwen2.5:0.5b")
 
 REPO_CYBERBROWSER = "https://github.com/FuturisticSoftwares/CyberBrowser"
 REPO_TERMINALDECK_UI = "https://github.com/FuturisticSoftwares/TerminalDeck-WebUI"
@@ -181,6 +188,60 @@ QLabel#secBadge {
 """
 
 
+_HUD_HTTP_PORT = 0
+
+
+def start_local_hud_server() -> int:
+    """Serve CyberBrowser startpage & VirtualDisplay on http://127.0.0.1:18780 so localStorage & embedded apps work 100% cleanly!"""
+    global _HUD_HTTP_PORT
+    if _HUD_HTTP_PORT:
+        return _HUD_HTTP_PORT
+
+    here = Path(__file__).resolve().parent
+    startpage_dir = Path("/opt/cyberdeck/cyberbrowser/startpage")
+    if not startpage_dir.exists():
+        startpage_dir = here / "startpage"
+    vdisplay_dir = Path("/opt/cyberdeck/virtual-display")
+    if not vdisplay_dir.exists():
+        alt = here.parent / "VirtualDisplay"
+        if alt.exists():
+            vdisplay_dir = alt
+
+    class HudServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class HudHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            pass
+
+        def translate_path(self, path: str) -> str:
+            clean = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+            if clean.startswith("/virtual-display"):
+                rel = clean[len("/virtual-display"):].lstrip("/") or "index.html"
+                base = vdisplay_dir.resolve()
+            else:
+                rel = clean[len("/startpage"):].lstrip("/") if clean.startswith("/startpage") else clean.lstrip("/")
+                rel = rel or "index.html"
+                base = startpage_dir.resolve()
+            candidate = (base / rel).resolve()
+            try:
+                candidate.relative_to(base)
+                return str(candidate)
+            except ValueError:
+                return str(base / "index.html")
+
+    for cand_port in (18780, 18781, 0):
+        try:
+            srv = HudServer(("127.0.0.1", cand_port), HudHandler)
+            _HUD_HTTP_PORT = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            return _HUD_HTTP_PORT
+        except OSError:
+            continue
+    return 0
+
+
 def resolve_local_file(*candidates: Path, fallback: str = "https://duckduckgo.com") -> str:
     for p in candidates:
         if p.exists():
@@ -189,6 +250,9 @@ def resolve_local_file(*candidates: Path, fallback: str = "https://duckduckgo.co
 
 
 def resolve_startpage_url() -> str:
+    p = start_local_hud_server()
+    if p:
+        return f"http://127.0.0.1:{p}/startpage/index.html"
     here = Path(__file__).resolve().parent
     return resolve_local_file(
         Path("/opt/cyberdeck/cyberbrowser/startpage/index.html"),
@@ -225,6 +289,9 @@ def resolve_world_url() -> str:
 
 
 def resolve_vdisplay_url() -> str:
+    p = start_local_hud_server()
+    if p:
+        return f"http://127.0.0.1:{p}/virtual-display/index.html"
     return resolve_local_file(
         Path("/opt/cyberdeck/virtual-display/index.html"),
         Path(__file__).resolve().parents[2] / "VirtualDisplay" / "index.html",
@@ -371,32 +438,162 @@ def run_github_self_update() -> str:
     return "\n".join(lines)
 
 
-def query_local_ollama(prompt: str, context_url: str) -> str:
-    payload = json.dumps({
-        "model": os.environ.get("CYBERDECK_AI_MODEL", "llama3.2"),
-        "prompt": (
-            f"You are CyberBrowser v{APP_VERSION} Local Agentic AI Assistant on CyberDeckOS.\n"
-            f"Active URL: {context_url}\nUser request: {prompt}\n"
-            "Reply concisely with defensive security, OSINT, or engineering guidance."
-        ),
-        "stream": False,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "http://127.0.0.1:11434/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def list_local_ollama_models() -> list[str]:
+    """Return installed local Ollama model tags from 127.0.0.1:11434."""
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("response", "(empty local AI response)")
+        with urllib.request.urlopen(f"{OLLAMA_API_BASE}/api/tags", timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            return [m.get("name", "") for m in (data.get("models") or []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def ensure_local_ollama_ready() -> tuple[bool, list[str], str]:
+    """Guarantee local Ollama daemon is awake and discover pre-installed built-in models."""
+    models = list_local_ollama_models()
+    if models:
+        return True, models, f"LOCAL OLLAMA ONLINE ({models[0]})"
+
+    # Check if API responds even before models list populates
+    api_up = False
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_API_BASE}/api/tags", timeout=1.5) as r:
+            api_up = (r.status == 200)
+    except Exception:
+        api_up = False
+
+    if not api_up:
+        ollama_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if Path("/usr/local/bin/ollama").exists() else "")
+        if not ollama_bin:
+            return False, [], "Ollama binary not found on this host"
+        env = os.environ.copy()
+        env["OLLAMA_HOST"] = "127.0.0.1:11434"
+        env.setdefault("HOME", str(Path.home()))
+        shared_models = Path("/var/lib/ollama/models")
+        if shared_models.exists():
+            env.setdefault("OLLAMA_MODELS", str(shared_models))
+        try:
+            with open("/tmp/cyberbrowser-ollama-serve.log", "a", encoding="utf-8") as logf:
+                subprocess.Popen([ollama_bin, "serve"], env=env, stdout=logf, stderr=subprocess.STDOUT)
+        except Exception as exc:
+            return False, [], f"Failed to start local Ollama: {exc}"
+        for _ in range(18):
+            time.sleep(0.4)
+            models = list_local_ollama_models()
+            if models:
+                return True, models, f"LOCAL OLLAMA ONLINE ({models[0]})"
+            try:
+                with urllib.request.urlopen(f"{OLLAMA_API_BASE}/api/tags", timeout=1.0) as r:
+                    if r.status == 200:
+                        api_up = True
+                        break
+            except Exception:
+                pass
+
+    models = list_local_ollama_models()
+    if models:
+        return True, models, f"LOCAL OLLAMA ONLINE ({models[0]})"
+    if api_up:
+        return True, [], "LOCAL OLLAMA ONLINE (no models loaded yet)"
+    return False, [], "Local Ollama daemon did not respond on 127.0.0.1:11434"
+
+
+def resolve_best_local_model(preferred: str = "", installed: list[str] | None = None) -> str:
+    models = installed if installed is not None else list_local_ollama_models()
+    if preferred and preferred in models:
+        return preferred
+    if preferred:
+        for m in models:
+            if m.split(":")[0] == preferred.split(":")[0]:
+                return m
+    if DEFAULT_LOCAL_AI_MODEL in models:
+        return DEFAULT_LOCAL_AI_MODEL
+    for pref in ("qwen2.5:0.5b", "qwen2.5:1.5b", "llama3.2:1b", "llama3.2:latest", "llama3.2", "phi3:mini", "mistral:latest"):
+        if pref in models:
+            return pref
+    if models:
+        return models[0]
+    return preferred or DEFAULT_LOCAL_AI_MODEL
+
+
+def query_local_ollama(
+    prompt: str,
+    context_url: str,
+    preferred_model: str = "",
+    history: list[dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    ok, installed, status_msg = ensure_local_ollama_ready()
+    if not ok:
+        return (
+            f"[LOCAL AI STANDBY] {status_msg}.\n"
+            "Local Ollama is built into CyberDeckOS — click 'REFRESH AI' or open '18 Ollama Local AI' on the desktop.",
+            "",
+        )
+
+    model_name = resolve_best_local_model(preferred_model, installed)
+    if not installed:
+        return (
+            "[LOCAL AI] Ollama engine is online on 127.0.0.1:11434, but no model files were detected in OLLAMA_MODELS.\n"
+            "Inside CyberDeckOS, built-in qwen2.5:0.5b is stored at /var/lib/ollama/models.",
+            model_name,
+        )
+
+    sys_msg = (
+        f"You are CyberBrowser v{APP_VERSION} Built-In Local Agentic AI Assistant running 100% locally via Ollama "
+        "on CyberDeckOS PROFESSIONAL. Answer ANY question the user asks clearly, accurately, and concisely "
+        "(general knowledge, cybersecurity, OSINT, Linux, coding, or web analysis)."
+    )
+    if context_url and not context_url.startswith("file:///opt/cyberdeck/cyberbrowser/startpage"):
+        sys_msg += f" Current active browser page URL: {context_url}."
+
+    messages = [{"role": "system", "content": sys_msg}]
+    if history:
+        messages.extend(history[-6:])
+    messages.append({"role": "user", "content": prompt})
+
+    # Prefer /api/chat for natural multi-turn answers; fallback to /api/generate
+    try:
+        chat_payload = json.dumps({
+            "model": model_name,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": 0.6, "num_predict": 512},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{OLLAMA_API_BASE}/api/chat",
+            data=chat_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            reply = ((data.get("message") or {}).get("content") or "").strip()
+            if reply:
+                return reply, model_name
+    except Exception:
+        pass
+
+    try:
+        gen_payload = json.dumps({
+            "model": model_name,
+            "prompt": f"{sys_msg}\n\nUser: {prompt}\nAssistant:",
+            "stream": False,
+            "options": {"temperature": 0.6, "num_predict": 512},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{OLLAMA_API_BASE}/api/generate",
+            data=gen_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            return (data.get("response") or "(empty local AI response)").strip(), model_name
     except Exception as exc:
         return (
-            f"[LOCAL AI OFFLINE] Could not reach local Ollama at 127.0.0.1:11434 ({exc}).\n"
-            "Start local AI in TerminalDeck:\n"
-            "  bash /opt/cyberdeck/ai-local/install-ollama-local.sh\n"
-            "  ollama run llama3.2"
+            f"[LOCAL AI ERROR] Model '{model_name}' failed on {OLLAMA_API_BASE} ({exc}).\n"
+            f"Detected local models: {', '.join(installed) or 'none'}",
+            model_name,
         )
 
 
@@ -465,7 +662,8 @@ def run_browser(initial_urls: list[str]) -> int:
 
     class AsyncSignals(QObject):
         text_ready = pyqtSignal(str)
-        ai_ready = pyqtSignal(str)
+        ai_ready = pyqtSignal(str, str)
+        ai_models_ready = pyqtSignal(list, str)
 
     class CyberWebPage(QWebEnginePage):
         """Custom QWebEnginePage that opens window.open / target=_blank in a real CyberBrowser tab."""
@@ -494,9 +692,11 @@ def run_browser(initial_urls: list[str]) -> int:
             self.setWindowIcon(self._app_icon)
 
             self.active_ua_key = "CYBER"
+            self.ai_history: list[dict[str, str]] = []
             self.signals = AsyncSignals()
             self.signals.text_ready.connect(self._set_inspector_text)
             self.signals.ai_ready.connect(self._append_ai_text)
+            self.signals.ai_models_ready.connect(self._apply_ai_models)
 
             data_dir = Path.home() / ".local" / "share" / "cyberbrowser"
             cache_dir = Path.home() / ".cache" / "cyberbrowser"
@@ -558,12 +758,11 @@ def run_browser(initial_urls: list[str]) -> int:
             vl.setSpacing(5)
 
             rail_items = [
-                ("⌂\nHOME", "railBtn", "CyberBrowser Home (Bing Search & Tools)", lambda: self.navigate_current(resolve_startpage_url())),
+                ("⌂\nHOME", "railBtn", "CyberBrowser Home (Bing Search & Custom Bookmarks)", lambda: self.navigate_current(resolve_startpage_url())),
                 ("◎\nWORLD", "railBtnOk", "Launch CyberWorld 3D (GOD'S EYE // OSINT & Real 3D Earth)", lambda: self.open_tab(resolve_world_url(), "CYBERWORLD 3D")),
-                ("✦\nPINOY", "railBtn", "PinoyUnknown Portal (pinoyunknown.github.io)", lambda: self.open_tab("https://pinoyunknown.github.io/", "PINOYUNKNOWN")),
                 ("▣\nV-DISP", "railBtn", "CyberDeckOS Virtual Screen Display", lambda: self.open_tab(resolve_vdisplay_url(), "VIRTUAL DISPLAY")),
                 ("ⓘ\nINFO", "railBtn", "SHOW-INFO Passive DNS/TLS/Header Inspector", self._toggle_info_dock),
-                ("★\nAI", "railBtnOk", "Local Agentic AI Sidekick (Ollama 127.0.0.1)", self._toggle_ai_dock),
+                ("★\nAI", "railBtnOk", "Built-In Local Agentic AI (Zero-Install Ollama 127.0.0.1)", self._toggle_ai_dock),
                 ("◆\nREWARD", "railBtnOk", "Join Microsoft Bing Rewards (Official Partner Referral Invite)", lambda: self.open_tab(BING_REWARDS_URL, "BING REWARDS")),
             ]
             for label, obj, tip, cb in rail_items:
@@ -661,21 +860,42 @@ def run_browser(initial_urls: list[str]) -> int:
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.info_dock)
             self.info_dock.hide()
 
-            # 2. Local Agentic AI Sidekick Dock
-            self.ai_dock = QDockWidget("CYBERBROWSER // LOCAL AGENTIC AI", self)
+            # 2. Built-In Local Agentic AI Sidekick Dock (Auto-detects & auto-starts Ollama!)
+            self.ai_dock = QDockWidget("CYBERBROWSER // BUILT-IN LOCAL AI", self)
             w_ai = QWidget()
             l_ai = QVBoxLayout(w_ai)
+            ai_top = QHBoxLayout()
+            self.ai_model_combo = QComboBox()
+            self.ai_model_combo.addItem(DEFAULT_LOCAL_AI_MODEL)
+            self.ai_model_combo.setToolTip("Auto-detected built-in local Ollama model")
+            b_ai_sync = QPushButton("↻")
+            b_ai_sync.setToolTip("Refresh local Ollama models")
+            b_ai_sync.setFixedWidth(28)
+            b_ai_sync.clicked.connect(self._refresh_ai_models)
+            b_ai_clear = QPushButton("CLR")
+            b_ai_clear.setToolTip("Clear AI conversation")
+            b_ai_clear.setFixedWidth(40)
+            b_ai_clear.clicked.connect(self._clear_ai_chat)
+            ai_top.addWidget(self.ai_model_combo, 1)
+            ai_top.addWidget(b_ai_sync)
+            ai_top.addWidget(b_ai_clear)
+            l_ai.addLayout(ai_top)
+
+            self.ai_status_lbl = QLabel("● SYNCING BUILT-IN LOCAL OLLAMA...")
+            self.ai_status_lbl.setStyleSheet("color:#6aff9c;font-size:10px;font-weight:700;")
+            l_ai.addWidget(self.ai_status_lbl)
+
             self.ai_log = QTextEdit()
             self.ai_log.setReadOnly(True)
             self.ai_log.setPlainText(
-                "Local-First Agentic AI Ready (127.0.0.1:11434 Ollama — Zero Cloud Leaks).\n"
-                "Ask a security, OSINT, or coding question about the active page below."
+                "CyberDeckOS Built-In Local Agentic AI Ready (100% Offline Ollama — Zero Install Needed).\n"
+                "Ask ANY question below — general knowledge, cybersecurity, OSINT, Linux, or coding."
             )
             l_ai.addWidget(self.ai_log)
             r_ai = QHBoxLayout()
             self.ai_input = QLineEdit()
             self.ai_input.setObjectName("aiInput")
-            self.ai_input.setPlaceholderText("Ask local CyberDeck AI...")
+            self.ai_input.setPlaceholderText("Ask CyberDeck Built-In AI anything...")
             self.ai_input.returnPressed.connect(self._send_ai_prompt)
             b_ask = QPushButton("ASK AI")
             b_ask.clicked.connect(self._send_ai_prompt)
@@ -685,6 +905,7 @@ def run_browser(initial_urls: list[str]) -> int:
             self.ai_dock.setWidget(w_ai)
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.ai_dock)
             self.ai_dock.hide()
+            self._refresh_ai_models()
 
         def current_view(self):
             return self.tabs.currentWidget()
@@ -799,7 +1020,39 @@ def run_browser(initial_urls: list[str]) -> int:
                 self._run_show_info()
 
         def _toggle_ai_dock(self):
-            self.ai_dock.setVisible(not self.ai_dock.isVisible())
+            show = not self.ai_dock.isVisible()
+            self.ai_dock.setVisible(show)
+            if show:
+                self._refresh_ai_models()
+                self.ai_input.setFocus()
+
+        def _refresh_ai_models(self):
+            def worker():
+                ok, models, msg = ensure_local_ollama_ready()
+                self.signals.ai_models_ready.emit(models if ok else [], msg)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _apply_ai_models(self, models: list, status_msg: str):
+            cur = self.ai_model_combo.currentText()
+            if models:
+                self.ai_model_combo.blockSignals(True)
+                self.ai_model_combo.clear()
+                for m in models:
+                    self.ai_model_combo.addItem(m)
+                best = resolve_best_local_model(cur, models)
+                idx = self.ai_model_combo.findText(best)
+                if idx >= 0:
+                    self.ai_model_combo.setCurrentIndex(idx)
+                self.ai_model_combo.blockSignals(False)
+                self.ai_status_lbl.setText(f"● READY · {best} (127.0.0.1:11434)")
+                self.ai_status_lbl.setStyleSheet("color:#6aff9c;font-size:10px;font-weight:700;")
+            else:
+                self.ai_status_lbl.setText(f"● {status_msg}")
+                self.ai_status_lbl.setStyleSheet("color:#f59e0b;font-size:10px;font-weight:700;")
+
+        def _clear_ai_chat(self):
+            self.ai_history.clear()
+            self.ai_log.setPlainText("Conversation cleared. Ask CyberDeck Built-In Local AI anything below.")
 
         def _run_show_info(self):
             v = self.current_view()
@@ -846,17 +1099,29 @@ def run_browser(initial_urls: list[str]) -> int:
             self.ai_input.clear()
             v = self.current_view()
             url = v.url().toString() if v else ""
-            self.ai_log.append(f"\n[YOU] {prompt}\n[AI] Thinking locally...")
-            threading.Thread(
-                target=lambda: self.signals.ai_ready.emit(query_local_ollama(prompt, url)),
-                daemon=True,
-            ).start()
+            chosen = self.ai_model_combo.currentText().strip()
+            hist_snap = list(self.ai_history)
+            self.ai_log.append(f"\n[YOU] {prompt}\n[AI ({chosen or DEFAULT_LOCAL_AI_MODEL})] Thinking locally...")
+
+            def worker():
+                reply, used_model = query_local_ollama(prompt, url, preferred_model=chosen, history=hist_snap)
+                if not reply.startswith("[LOCAL AI"):
+                    self.ai_history.append({"role": "user", "content": prompt})
+                    self.ai_history.append({"role": "assistant", "content": reply})
+                    if len(self.ai_history) > 12:
+                        self.ai_history = self.ai_history[-12:]
+                self.signals.ai_ready.emit(reply, used_model or chosen)
+
+            threading.Thread(target=worker, daemon=True).start()
 
         def _set_inspector_text(self, text: str):
             self.info_out.setPlainText(text)
 
-        def _append_ai_text(self, text: str):
-            self.ai_log.append(f"[CYBERDECK AI]\n{text}\n")
+        def _append_ai_text(self, text: str, used_model: str):
+            if used_model:
+                self.ai_status_lbl.setText(f"● READY · {used_model} (127.0.0.1:11434)")
+                self.ai_status_lbl.setStyleSheet("color:#6aff9c;font-size:10px;font-weight:700;")
+            self.ai_log.append(f"[CYBERDECK AI · {used_model or 'LOCAL'}]\n{text}\n")
 
         def _handle_download(self, dl: QWebEngineDownloadRequest):
             dl_dir = Path.home() / "Downloads"
@@ -879,9 +1144,11 @@ def run_browser(initial_urls: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    urls = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
     if "--version" in sys.argv:
         print(f"{APP_NAME} v{APP_VERSION} (CyberDeckOS PROFESSIONAL — Holographic Privacy & Agentic AI Browser)")
         sys.exit(0)
+    urls = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+    if "--vdisplay" in sys.argv and not urls:
+        urls = [resolve_vdisplay_url()]
     sys.exit(run_browser(urls))
 
