@@ -889,7 +889,11 @@ def run_browser(initial_urls: list[str]) -> int:
             self.ai_log.setReadOnly(True)
             self.ai_log.setPlainText(
                 "CyberDeckOS Built-In Local Agentic AI Ready (100% Offline Ollama — Zero Install Needed).\n"
-                "Ask ANY question below — general knowledge, cybersecurity, OSINT, Linux, or coding."
+                "Ask ANY question below — general knowledge, cybersecurity, OSINT, Linux, or coding.\n\n"
+                "Quick Guide — Install More Models / Update Ollama:\n"
+                "  • Open '18 Ollama Local AI' on Desktop for 1-Click Model Installer & Engine Updater\n"
+                "  • Or in Konsole: ollama pull llama3.2:1b  |  curl -fsSL https://ollama.com/install.sh | sudo sh\n"
+                "  • Then click ↻ above to select your newly installed model."
             )
             l_ai.addWidget(self.ai_log)
             r_ai = QHBoxLayout()
