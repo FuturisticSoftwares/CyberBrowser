@@ -599,7 +599,7 @@ def query_local_ollama(
 
 def run_browser(initial_urls: list[str]) -> int:
     try:
-        from PyQt6.QtCore import QObject, QSize, Qt, QUrl, pyqtSignal
+        from PyQt6.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
         from PyQt6.QtGui import QAction, QIcon, QKeySequence
         from PyQt6.QtWebEngineCore import (
             QWebEngineDownloadRequest,
@@ -1136,12 +1136,63 @@ def run_browser(initial_urls: list[str]) -> int:
             dl.accept()
             self.status.showMessage(f"[DOWNLOADING] {fname} -> {dl_dir}")
 
+    def _build_themed_qss() -> tuple[str, float]:
+        tfile = Path.home() / ".config" / "cyberdeck-theme.json"
+        cfile = Path.home() / ".config" / "cyberdeck-theme.conf"
+        mt = 0.0
+        pal = {
+            "primary": "#38ecff", "secondary": "#6aff9c", "dim": "#184e69",
+            "bg": "#040b16", "bg2": "#071425", "font": "#e6fbff", "muted": "#7ea8c4",
+        }
+        try:
+            if tfile.exists():
+                mt = max(mt, tfile.stat().st_mtime)
+                d = json.loads(tfile.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    for k in pal:
+                        if d.get(k):
+                            pal[k] = str(d[k]).strip()
+            elif cfile.exists():
+                mt = max(mt, cfile.stat().st_mtime)
+                m = {"PRIMARY_HEX": "primary", "SECONDARY_HEX": "secondary", "DIM_HEX": "dim",
+                     "BG_HEX": "bg", "BG2_HEX": "bg2", "FONT_HEX": "font", "MUTED_HEX": "muted"}
+                for ln in cfile.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        if m.get(k.strip()) and v.strip():
+                            pal[m[k.strip()]] = v.strip()
+        except Exception:
+            pass
+        qss = HUD_QSS
+        if pal["primary"].lower() != "#38ecff":
+            repl = [
+                ("#38ecff", pal["primary"]), ("#6aff9c", pal["secondary"]), ("#2ef2a4", pal["secondary"]),
+                ("#8df5d2", pal["font"]), ("#e6fbff", pal["font"]), ("#dff6ff", pal["font"]), ("#8adfff", pal["font"]),
+                ("#7ea8c4", pal["muted"]), ("#6ab5cf", pal["muted"]),
+                ("#040b16", pal["bg"]), ("#040b15", pal["bg"]), ("#030710", pal["bg"]), ("#02060e", pal["bg"]), ("#02060d", pal["bg"]),
+                ("#071425", pal["bg2"]), ("#0c2238", pal["bg2"]), ("#071222", pal["bg2"]), ("#061121", pal["bg2"]), ("#08182b", pal["bg2"]),
+                ("#184e69", pal["dim"]), ("#13384f", pal["dim"]), ("#1d5b7a", pal["dim"]), ("#163b52", pal["dim"]), ("#18445c", pal["dim"]), ("#143347", pal["dim"]),
+            ]
+            for old, new in repl:
+                qss = qss.replace(old, new)
+        return qss, mt
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName("01-cyberbrowser")
-    app.setStyleSheet(HUD_QSS)
+    init_qss, last_mt = _build_themed_qss()
+    app.setStyleSheet(init_qss)
     win = CyberBrowserV2(initial_urls)
+    win._theme_mt = last_mt
+    def _poll_browser_theme():
+        qss, mt = _build_themed_qss()
+        if mt != win._theme_mt:
+            win._theme_mt = mt
+            app.setStyleSheet(qss)
+    win._t_theme = QTimer(win)
+    win._t_theme.timeout.connect(_poll_browser_theme)
+    win._t_theme.start(2500)
     app.setWindowIcon(win._app_icon)
     win.show()
     return app.exec()
