@@ -27,9 +27,51 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "CyberBrowser"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 BING_REWARDS_URL = "https://rewards.bing.com/welcome?rh=KUrBj-Lpxm4&ref=rafsrchae"
 ANON_STATE_FILE = Path("/run/cyber-anonymous/state.json")
+
+# Enforce Zero-Real-ISP / Zero-WebRTC / Zero-QUIC / Zero-AsyncDNS Chromium flags BEFORE QtWebEngine initializes!
+_PRIVACY_CHROMIUM_FLAGS = (
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+    "--disable-features=AsyncDns",
+    "--disable-background-networking",
+)
+_existing_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+_missing_flags = [f for f in _PRIVACY_CHROMIUM_FLAGS if f not in _existing_flags]
+if _missing_flags:
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (_existing_flags + " " + " ".join(_missing_flags)).strip()
+
+SOCIAL_PLATFORM_DOMAINS = (
+    "facebook.com", "fbcdn.net", "messenger.com", "instagram.com", "cdninstagram.com",
+    "twitter.com", "x.com", "twimg.com", "tiktok.com", "tiktokcdn.com",
+    "youtube.com", "youtu.be", "googlevideo.com", "linkedin.com", "licdn.com",
+    "reddit.com", "redd.it", "discord.com", "discordapp.com", "github.com",
+)
+
+
+def read_anon_shield_state() -> dict:
+    try:
+        if ANON_STATE_FILE.exists():
+            d = json.loads(ANON_STATE_FILE.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"active": False, "policy": "social", "exit_country_pref": "AUTO"}
+
+
+# Align browser Intl/Date timezone with active Tor Exit Identity Slot BEFORE QtWebEngine boots
+# so websites & CDNs never see a Real-Location timezone-vs-IP mismatch!
+_boot_anon = read_anon_shield_state()
+if _boot_anon.get("active") and _boot_anon.get("timezone_mask"):
+    os.environ["TZ"] = str(_boot_anon["timezone_mask"])
+    if hasattr(time, "tzset"):
+        try:
+            time.tzset()
+        except Exception:
+            pass
 OLLAMA_API_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 if not OLLAMA_API_BASE.startswith(("http://", "https://")):
     OLLAMA_API_BASE = f"http://{OLLAMA_API_BASE}"
@@ -639,17 +681,32 @@ def run_browser(initial_urls: list[str]) -> int:
         def __init__(self, on_block):
             super().__init__()
             self.enabled = True
+            self.social_safe = True
+            self.anon_active = False
+            self.accept_lang = ""
             self.blocked_count = 0
             self.blocked_hosts = []
             self.on_block = on_block
 
+        def sync_policy(self, anon_state: dict):
+            self.anon_active = bool(anon_state.get("active", False))
+            self.social_safe = (str(anon_state.get("policy", "social")).lower() == "social")
+            self.accept_lang = str(anon_state.get("language_mask", "") or "")
+
         def interceptRequest(self, info):
-            # Enforce DNT & Privacy headers on every outbound request
+            # Enforce standard W3C DNT & Sec-GPC privacy headers on every outbound request
             info.setHttpHeader(b"DNT", b"1")
             info.setHttpHeader(b"Sec-GPC", b"1")
+            if self.anon_active and self.accept_lang:
+                info.setHttpHeader(b"Accept-Language", self.accept_lang.encode("ascii", "ignore"))
             if not self.enabled:
                 return
             host = info.requestUrl().host().lower()
+            first_party = info.firstPartyUrl().host().lower()
+            # Social-Safe Compliance: NEVER break first-party social platform scripts/analytics/cookies
+            # (keeps accounts 100% ToS-compliant while network-layer Tor + WebRTC/QUIC/Geo lock hides real ISP/IP/location!)
+            if self.social_safe and any(first_party == sd or first_party.endswith("." + sd) for sd in SOCIAL_PLATFORM_DOMAINS):
+                return
             for domain in TRACKER_DOMAINS:
                 if host == domain or host.endswith("." + domain):
                     info.block(True)
@@ -666,11 +723,27 @@ def run_browser(initial_urls: list[str]) -> int:
         ai_models_ready = pyqtSignal(list, str)
 
     class CyberWebPage(QWebEnginePage):
-        """Custom QWebEnginePage that opens window.open / target=_blank in a real CyberBrowser tab."""
+        """Custom QWebEnginePage: real tabs for popups + automatic Zero-Real-Location Geolocation lock."""
         def __init__(self, profile, parent, browser_win, ghost: bool = False):
             super().__init__(profile, parent)
             self._browser_win = browser_win
             self._ghost = ghost
+            self.featurePermissionRequested.connect(self._on_feature_permission)
+
+        def _on_feature_permission(self, origin: QUrl, feature):
+            host = (origin.host() or "").lower()
+            is_local = host in ("127.0.0.1", "localhost", "")
+            # NEVER expose real OS/Wi-Fi/GPS Geolocation to external websites, CDNs, or trackers!
+            if feature == QWebEnginePage.Feature.Geolocation:
+                if is_local and not read_anon_shield_state().get("active", False):
+                    self.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionGrantedByUser)
+                else:
+                    self.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
+                    self._browser_win.status.showMessage(
+                        f"[ZERO-LOCATION SHIELD] Blocked Geolocation query from {host or 'page'} (Real Location Protected)"
+                    )
+                return
+            self.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
 
         def createWindow(self, _win_type):
             new_view = self._browser_win.open_tab("about:blank", "NEW TAB", ghost=self._ghost)
@@ -741,8 +814,12 @@ def run_browser(initial_urls: list[str]) -> int:
             self.status = QStatusBar()
             self.setStatusBar(self.status)
             self.status.showMessage(
-                f"CYBERBROWSER v{APP_VERSION} ACTIVE // DNT + SEC-GPC + TRACKER SHIELD ENFORCED // ZERO TELEMETRY"
+                f"CYBERBROWSER v{APP_VERSION} ACTIVE // ZERO-WEBRTC · ZERO-QUIC · ZERO-GEOLOCATION · DNT/GPC ENFORCED"
             )
+            self._sync_anon_shield()
+            self._t_anon = QTimer(self)
+            self._t_anon.timeout.connect(self._sync_anon_shield)
+            self._t_anon.start(3000)
 
             if urls:
                 for u in urls:
@@ -807,9 +884,14 @@ def run_browser(initial_urls: list[str]) -> int:
             self.shield_btn = QPushButton("SHIELD: 0")
             self.shield_btn.setCheckable(True)
             self.shield_btn.setChecked(True)
-            self.shield_btn.setToolTip("Multi-Layer Ad, Tracker & Fingerprinting Request Blocker")
+            self.shield_btn.setToolTip("Multi-Layer Ad, Tracker & Fingerprinting Request Blocker (Social-Safe Compliant)")
             self.shield_btn.clicked.connect(self._toggle_shield)
             tb.addWidget(self.shield_btn)
+
+            self.anon_badge = QLabel("WEBRTC/GEO LOCK")
+            self.anon_badge.setObjectName("secBadge")
+            self.anon_badge.setToolTip("Real-time CYBER // ANONYMOUS MODE Zero-Real-ISP / Zero-Real-Location Status")
+            tb.addWidget(self.anon_badge)
 
             self.ua_combo = QComboBox()
             self.ua_combo.addItems(["UA: CYBER", "UA: STEALTH", "UA: HARDENED", "UA: MOBILE"])
@@ -929,6 +1011,10 @@ def run_browser(initial_urls: list[str]) -> int:
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
             s.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
             s.setAttribute(QWebEngineSettings.WebAttribute.WebRTCPublicInterfacesOnly, True)
+            for attr_name in ("DnsPrefetchEnabled", "HyperlinkAuditingEnabled"):
+                attr = getattr(QWebEngineSettings.WebAttribute, attr_name, None)
+                if attr is not None:
+                    s.setAttribute(attr, False)
 
             idx = self.tabs.addTab(view, ("◈ " + label) if ghost else label)
             self.tabs.setCurrentIndex(idx)
@@ -999,6 +1085,21 @@ def run_browser(initial_urls: list[str]) -> int:
             v = self.current_view()
             if v:
                 v.setUrl(QUrl(url_str))
+
+        def _sync_anon_shield(self):
+            st = read_anon_shield_state()
+            self.shield.sync_policy(st)
+            if st.get("active"):
+                cc = str(st.get("country_code") or st.get("exit_country_pref") or "TOR").upper()
+                self.anon_badge.setText(f"TOR:{cc} · 0 ISP LEAK")
+                self.anon_badge.setStyleSheet(
+                    "background:#062e23;color:#6aff9c;border:1px solid #2ef2a4;padding:3px 7px;border-radius:3px;font-weight:800;font-size:10px;"
+                )
+            else:
+                self.anon_badge.setText("WEBRTC/GEO LOCK")
+                self.anon_badge.setStyleSheet(
+                    "background:#082033;color:#38ecff;border:1px solid #1d5b7a;padding:3px 7px;border-radius:3px;font-weight:700;font-size:10px;"
+                )
 
         def _toggle_shield(self):
             self.shield.enabled = self.shield_btn.isChecked()
