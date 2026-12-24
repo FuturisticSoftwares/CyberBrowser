@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "CyberBrowser"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 BING_REWARDS_URL = "https://rewards.bing.com/welcome?rh=KUrBj-Lpxm4&ref=rafsrchae"
 ANON_STATE_FILE = Path("/run/cyber-anonymous/state.json")
 
@@ -1087,15 +1087,42 @@ def run_browser(initial_urls: list[str]) -> int:
                 v.setUrl(QUrl(url_str))
 
         def _sync_anon_shield(self):
+            from PyQt6.QtNetwork import QNetworkProxy
             st = read_anon_shield_state()
             self.shield.sync_policy(st)
             if st.get("active"):
-                cc = str(st.get("country_code") or st.get("exit_country_pref") or "TOR").upper()
-                self.anon_badge.setText(f"TOR:{cc} · 0 ISP LEAK")
+                # Apply coherent spoofed User-Agent from active Multi-Identity Slot (ID-01..ID-05)
+                spoof_ua = str(st.get("user_agent") or "").strip()
+                if spoof_ua:
+                    if self.profile.httpUserAgent() != spoof_ua:
+                        self.profile.setHttpUserAgent(spoof_ua)
+                    if self.ghost_profile.httpUserAgent() != spoof_ua:
+                        self.ghost_profile.setHttpUserAgent(spoof_ua)
+                # Auto-route browser through Tor-Chained Residential / Public Proxy Bridge (127.0.0.1:1088) when active!
+                if st.get("relay_enabled") and int(st.get("relay_bridge_port") or 0) > 0:
+                    bport = int(st.get("relay_bridge_port", 1088))
+                    if getattr(self, "_active_proxy_port", 0) != bport:
+                        QNetworkProxy.setApplicationProxy(
+                            QNetworkProxy(QNetworkProxy.ProxyType.HttpProxy, "127.0.0.1", bport)
+                        )
+                        self._active_proxy_port = bport
+                    rkind = str(st.get("relay_kind") or "PROXY").upper()
+                    rip = str(st.get("relay_final_ip") or st.get("relay_addr") or f":{bport}")
+                    self.anon_badge.setText(f"TOR->{rkind}:{rip[:16]}")
+                else:
+                    if getattr(self, "_active_proxy_port", 0) != 0:
+                        QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+                        self._active_proxy_port = 0
+                    cc = str(st.get("country_code") or st.get("exit_country_pref") or "TOR").upper()
+                    tip = str(st.get("ipv4") or "")
+                    self.anon_badge.setText(f"TOR:{cc} · {tip[:15]}" if tip and "." in tip else f"TOR:{cc} · 0 ISP LEAK")
                 self.anon_badge.setStyleSheet(
                     "background:#062e23;color:#6aff9c;border:1px solid #2ef2a4;padding:3px 7px;border-radius:3px;font-weight:800;font-size:10px;"
                 )
             else:
+                if getattr(self, "_active_proxy_port", 0) != 0:
+                    QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+                    self._active_proxy_port = 0
                 self.anon_badge.setText("WEBRTC/GEO LOCK")
                 self.anon_badge.setStyleSheet(
                     "background:#082033;color:#38ecff;border:1px solid #1d5b7a;padding:3px 7px;border-radius:3px;font-weight:700;font-size:10px;"
