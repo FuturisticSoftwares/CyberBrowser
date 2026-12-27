@@ -27,17 +27,46 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "CyberBrowser"
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 BING_REWARDS_URL = "https://rewards.bing.com/welcome?rh=KUrBj-Lpxm4&ref=rafsrchae"
 ANON_STATE_FILE = Path("/run/cyber-anonymous/state.json")
 
-# Enforce Zero-Real-ISP / Zero-WebRTC / Zero-QUIC / Zero-AsyncDNS Chromium flags BEFORE QtWebEngine initializes!
-_PRIVACY_CHROMIUM_FLAGS = (
+
+def _detect_virtual_gpu() -> bool:
+    """Detect VirtualBox/VMware/QEMU virtual GPUs where Chromium's GPU blocklist breaks WebGL2."""
+    try:
+        for p in (
+            Path("/sys/class/dmi/id/product_name"),
+            Path("/sys/class/dmi/id/sys_vendor"),
+            Path("/sys/class/dmi/id/board_vendor"),
+        ):
+            if p.exists():
+                txt = p.read_text(encoding="utf-8", errors="ignore").lower()
+                if any(k in txt for k in ("virtualbox", "vmware", "qemu", "kvm", "innotek", "oracle", "bochs")):
+                    return True
+        for ue in Path("/sys/class/drm").glob("card*/device/uevent"):
+            txt = ue.read_text(encoding="utf-8", errors="ignore").lower()
+            if any(k in txt for k in ("vmwgfx", "virtio", "bochs", "qxl", "vboxvideo")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+# Enforce Zero-Real-ISP Privacy + Guaranteed WebGL2 (Real 3D Earth / MapLibre GL) BEFORE QtWebEngine boots!
+_PRIVACY_CHROMIUM_FLAGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-quic",
     "--disable-features=AsyncDns",
     "--disable-background-networking",
-)
+    "--enable-webgl",
+    "--ignore-gpu-blocklist",
+    "--enable-unsafe-swiftshader",
+    "--enable-accelerated-2d-canvas",
+]
+if _detect_virtual_gpu():
+    # VirtualBox VMSVGA / QEMU / VMware: ANGLE SwiftShader delivers 100% stable WebGL2 for Real 3D Earth!
+    _PRIVACY_CHROMIUM_FLAGS.extend(["--use-gl=angle", "--use-angle=swiftshader"])
 _existing_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
 _missing_flags = [f for f in _PRIVACY_CHROMIUM_FLAGS if f not in _existing_flags]
 if _missing_flags:
@@ -312,10 +341,11 @@ def resolve_cctv_url() -> str:
 
 def resolve_world_url() -> str:
     os_user = os.environ.get("USER") or os.environ.get("USERNAME") or "whitehat"
+    q = f"osuser={urllib.parse.quote(os_user)}&world=1&cyberbrowser=1"
     for port in (8765, 7777):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-                return f"http://127.0.0.1:{port}/index.html?osuser={urllib.parse.quote(os_user)}"
+                return f"http://127.0.0.1:{port}/index.html?{q}"
         except OSError:
             pass
     # Auto-start local CyberWorld 3D server on CyberDeckOS if installed
@@ -324,10 +354,10 @@ def resolve_world_url() -> str:
         try:
             subprocess.run([str(launcher), "--server-only"], timeout=8, check=False)
             with socket.create_connection(("127.0.0.1", 8765), timeout=0.6):
-                return f"http://127.0.0.1:8765/index.html?osuser={urllib.parse.quote(os_user)}"
+                return f"http://127.0.0.1:8765/index.html?{q}"
         except Exception:
             pass
-    return "https://futuristicsoftwares.github.io/"
+    return "https://futuristicsoftwares.github.io/?world=1&cyberbrowser=1"
 
 
 def resolve_vdisplay_url() -> str:
@@ -753,7 +783,12 @@ def run_browser(initial_urls: list[str]) -> int:
         def __init__(self, urls: list[str]):
             super().__init__()
             self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} // CyberDeckOS Tactical Privacy & Agentic AI Engine")
-            self.resize(1380, 860)
+            scr = QApplication.primaryScreen()
+            if scr:
+                ag = scr.availableGeometry()
+                self.resize(min(1520, max(1220, ag.width() - 48)), min(940, max(780, ag.height() - 36)))
+            else:
+                self.resize(1480, 920)
             from PyQt6.QtGui import QPixmap
             icon_path = resolve_icon_path()
             if icon_path:
@@ -836,7 +871,7 @@ def run_browser(initial_urls: list[str]) -> int:
 
             rail_items = [
                 ("⌂\nHOME", "railBtn", "CyberBrowser Home (Bing Search & Custom Bookmarks)", lambda: self.navigate_current(resolve_startpage_url())),
-                ("◎\nWORLD", "railBtnOk", "Launch CyberWorld 3D (GOD'S EYE // OSINT & Real 3D Earth)", lambda: self.open_tab(resolve_world_url(), "CYBERWORLD 3D")),
+                ("◎\nWORLD", "railBtnOk", "Launch CyberWorld 3D (GOD'S EYE // OSINT & Real 3D Earth Full-View)", self._open_world_tab),
                 ("▣\nV-DISP", "railBtn", "CyberDeckOS Virtual Screen Display", lambda: self.open_tab(resolve_vdisplay_url(), "VIRTUAL DISPLAY")),
                 ("ⓘ\nINFO", "railBtn", "SHOW-INFO Passive DNS/TLS/Header Inspector", self._toggle_info_dock),
                 ("★\nAI", "railBtnOk", "Built-In Local Agentic AI (Zero-Install Ollama 127.0.0.1)", self._toggle_ai_dock),
@@ -995,6 +1030,19 @@ def run_browser(initial_urls: list[str]) -> int:
 
         def current_view(self):
             return self.tabs.currentWidget()
+
+        def _open_world_tab(self):
+            # Give Real 3D Earth GOD'S EYE 100% unobstructed viewport width inside CyberBrowser!
+            if self.info_dock.isVisible():
+                self.info_dock.hide()
+            if self.ai_dock.isVisible():
+                self.ai_dock.hide()
+            scr = QApplication.primaryScreen()
+            if scr and not self.isMaximized():
+                ag = scr.availableGeometry()
+                if self.width() < min(1480, ag.width() - 40) or self.height() < min(880, ag.height() - 40):
+                    self.resize(min(1540, ag.width() - 28), min(960, ag.height() - 24))
+            self.open_tab(resolve_world_url(), "CYBERWORLD 3D")
 
         def open_tab(self, url_str: str, label: str = "Loading...", ghost: bool = False):
             view = QWebEngineView()
