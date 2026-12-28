@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "CyberBrowser"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 BING_REWARDS_URL = "https://rewards.bing.com/welcome?rh=KUrBj-Lpxm4&ref=rafsrchae"
 ANON_STATE_FILE = Path("/run/cyber-anonymous/state.json")
 
@@ -1245,9 +1245,19 @@ def run_browser(initial_urls: list[str]) -> int:
                         self.profile.setHttpUserAgent(spoof_ua)
                     if self.ghost_profile.httpUserAgent() != spoof_ua:
                         self.ghost_profile.setHttpUserAgent(spoof_ua)
-                # Auto-route browser through Tor-Chained Residential / Public Proxy Bridge (127.0.0.1:1088) when active!
-                if st.get("relay_enabled") and int(st.get("relay_bridge_port") or 0) > 0:
-                    bport = int(st.get("relay_bridge_port", 1088))
+                # Auto-route browser through Tor-Chained Residential / Public Proxy Bridge (127.0.0.1:1088) when active,
+                # BUT strictly guard against broken loopback self-loops (127.0.0.1:9050/9040/1088) or dead bridges!
+                raddr_raw = str(st.get("relay_addr") or "").strip().lower()
+                is_bad_loop = any(raddr_raw.startswith(p) for p in ("127.0.0.1:9050", "localhost:9050", "127.0.0.1:9040", "127.0.0.1:1088"))
+                bport = int(st.get("relay_bridge_port") or 0)
+                bridge_alive = False
+                if st.get("relay_enabled") and bport > 0 and not is_bad_loop:
+                    try:
+                        with socket.create_connection(("127.0.0.1", bport), timeout=0.25):
+                            bridge_alive = True
+                    except OSError:
+                        bridge_alive = False
+                if bridge_alive:
                     if getattr(self, "_active_proxy_port", 0) != bport:
                         QNetworkProxy.setApplicationProxy(
                             QNetworkProxy(QNetworkProxy.ProxyType.HttpProxy, "127.0.0.1", bport)
@@ -1257,6 +1267,7 @@ def run_browser(initial_urls: list[str]) -> int:
                     rip = str(st.get("relay_final_ip") or st.get("relay_addr") or f":{bport}")
                     self.anon_badge.setText(f"TOR->{rkind}:{rip[:16]}")
                 else:
+                    # Pure Tor mode: Transparent iptables redirects all TCP/DNS via Tor with zero ERR_TUNNEL_CONNECTION_FAILED!
                     if getattr(self, "_active_proxy_port", 0) != 0:
                         QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
                         self._active_proxy_port = 0
